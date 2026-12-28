@@ -62,6 +62,17 @@ def create_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_runtime_config(config_path: str, dry_run: bool):
+    """Use the same default-config fallback across parent and workers."""
+    try:
+        return load_brokers(config_path)
+    except FileNotFoundError:
+        if dry_run and config_path == "sensors/brokers.yml":
+            logging.warning("No default configuration; using defaults for --dry-run.")
+            return [Broker(host="dry-run", port=1883, tls=False)], {}, Path(config_path)
+        raise
+
+
 def _run_worker(
     *,
     config_path: str,
@@ -73,7 +84,7 @@ def _run_worker(
     """Worker process entry point for multi-process mode."""
     setup_logging(str(cli_overrides.get("log_level", "INFO")))
 
-    brokers, rest, _ = load_brokers(config_path)
+    brokers, rest, _ = _load_runtime_config(config_path, cli_overrides.get("dry_run", False))
     cli = argparse.Namespace(**cli_overrides)
     sim = parse_simulation_config(rest, cli)
     sim.client_id_prefix = f"{sim.client_id_prefix}-w{worker_id}"
@@ -116,15 +127,7 @@ def main() -> None:
 
     # Load configuration
     try:
-        brokers, rest, _ = load_brokers(args.config)
-    except FileNotFoundError as e:
-        if args.dry_run and args.config == "sensors/brokers.yml":
-            logging.warning(f"Config not found ({e}). Using defaults for --dry-run.")
-            brokers = [Broker(host="dry-run", port=1883, tls=False)]
-            rest = {}
-        else:
-            logging.error(f"Config error: {e}")
-            raise SystemExit(2)
+        brokers, rest, _ = _load_runtime_config(args.config, args.dry_run)
     except Exception as e:
         logging.error(f"Config error: {e}")
         raise SystemExit(2)
@@ -226,6 +229,11 @@ def main() -> None:
                 for p in procs:
                     if p.is_alive():
                         p.terminate()
+        if stop_requested["flag"]:
+            raise SystemExit(130)
+        if any(p.exitcode != 0 for p in procs):
+            logging.error("One or more simulator workers failed")
+            raise SystemExit(1)
     finally:
         try:
             signal.signal(signal.SIGINT, prev_sigint)
